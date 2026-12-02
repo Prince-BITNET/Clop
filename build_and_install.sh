@@ -47,6 +47,32 @@ if [ "$SKIP_PULL" = false ]; then
   echo "✅ Updated to latest upstream"
 fi
 
+# ── 1b. Say which version we are about to build, and whether upstream source ──
+#     is behind the newest release. FuzzyIdeas stopped publishing source after
+#     3.5.0 ("Commits to this repo have been paused", README), so every release
+#     from 3.6.0 on is a signed DMG with its tag re-pointed at the frozen commit.
+#     `git fetch upstream main` therefore returns 3.5.0 source forever, and this
+#     build cannot include newer release changes. Warn instead of doing it quietly.
+SOURCE_VERSION="$(grep -m1 'MARKETING_VERSION = ' Clop.xcodeproj/project.pbxproj | sed 's/.*MARKETING_VERSION = \(.*\);/\1/')"
+LATEST_RELEASE="$(curl -fsSL --max-time 10 \
+  https://api.github.com/repos/FuzzyIdeas/Clop/releases/latest 2>/dev/null \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name","").lstrip("v"))' 2>/dev/null || true)"
+echo "🧾 Source version: ${SOURCE_VERSION:-unknown} ($(git rev-parse --short HEAD 2>/dev/null || echo no-git))"
+if [ -n "$LATEST_RELEASE" ] && [ -n "$SOURCE_VERSION" ]; then
+  if python3 - "$SOURCE_VERSION" "$LATEST_RELEASE" <<'PY'
+import sys
+def parts(v):
+    return [int(p) for p in v.split(".") if p.isdigit()]
+a, b = parts(sys.argv[1]), parts(sys.argv[2])
+sys.exit(0 if b > a else 1)
+PY
+  then
+    echo "⚠️  Latest release is $LATEST_RELEASE, but upstream source is still $SOURCE_VERSION."
+    echo "   Source publishing stopped after 3.5.0, so $LATEST_RELEASE can only be had as the"
+    echo "   signed DMG release. This build will keep using the local Pro stubs."
+  fi
+fi
+
 # ── 2. Apply local dev patches ────────────────────────────────────────────────
 echo "🔧 Applying local development patches..."
 
@@ -320,7 +346,11 @@ echo "✅ Build succeeded"
 # ── 6. Install ────────────────────────────────────────────────────────────────
 echo "📦 Installing to /Applications..."
 rm -rf /Applications/Clop.app
-cp -r ./build/Build/Products/Release/Clop.app /Applications/
+# ditto, not cp -r: cp -r dereferences the versioned-framework symlinks
+# (Sparkle.framework/Sparkle -> Versions/Current/Sparkle), which duplicates
+# every framework and makes codesign --verify fail with
+# "bundle format is ambiguous (could be app or framework)".
+ditto ./build/Build/Products/Release/Clop.app /Applications/Clop.app
 
 # ── 7. Re-sign all components ─────────────────────────────────────────────────
 echo "🔏 Signing app components..."
@@ -329,6 +359,11 @@ find /Applications/Clop.app -type d \( -name "*.framework" -o -name "*.appex" \)
 done
 codesign --force --sign - /Applications/Clop.app/Contents/SharedSupport/ClopCLI 2>/dev/null || true
 codesign --force --sign - /Applications/Clop.app 2>/dev/null || true
+
+if ! codesign --verify /Applications/Clop.app 2>/dev/null; then
+  echo "⚠️  Installed bundle fails codesign --verify (framework layout broken?):"
+  codesign --verify --verbose=2 /Applications/Clop.app 2>&1 | tail -5
+fi
 
 # ── 8. Remove quarantine ──────────────────────────────────────────────────────
 xattr -rd com.apple.quarantine /Applications/Clop.app 2>/dev/null || true
